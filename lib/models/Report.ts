@@ -11,6 +11,7 @@ export interface IReport extends Document {
     trends: string[];
     anomalies: string[];
     recommendations: string[];
+    deepInsights?: any;
   };
   charts: {
     type: string;
@@ -59,6 +60,9 @@ const ReportSchema: Schema = new Schema(
       recommendations: [{
         type: String,
       }],
+      deepInsights: {
+        type: Schema.Types.Mixed,
+      },
     },
     charts: [{
       type: {

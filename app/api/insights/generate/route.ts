@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
 import { ParsedData } from '@/lib/utils/dataParser';
+import { generateInsights, Insights } from '@/lib/utils/insights';
+import { DeepInsights, formatMetricValue } from '@/lib/utils/analyticsEngine';
 
 interface InsightsRequest {
   data: ParsedData;
@@ -18,229 +20,162 @@ export async function POST(request: NextRequest) {
 
     const body: InsightsRequest = await request.json();
     const { data } = body;
-    requestData = data; // Store for fallback
+    requestData = data;
 
     if (!data || !data.columns || !data.rows) {
-      return NextResponse.json(
-        { error: 'Invalid data format' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: 'Invalid data format' }, { status: 400 });
     }
 
-    // Check if OpenAI API key is configured
+    // Compute exact statistical & analytical insights first
+    const baselineInsights = generateInsights(data);
     const openaiApiKey = process.env.OPENAI_API_KEY;
 
-    if (!openaiApiKey) {
-      // Fallback to rule-based insights if no API key
-      const { generateInsights } = await import('@/lib/utils/insights');
-      const insights = generateInsights(data);
-      return NextResponse.json(insights);
+    if (!openaiApiKey || !baselineInsights.deepInsights) {
+      return NextResponse.json(baselineInsights);
     }
 
-    // Prepare data summary for AI
-    const dataSummary = prepareDataSummary(data);
+    const dataSummary = prepareRichStatisticalDigest(data, baselineInsights.deepInsights);
 
-    // Call OpenAI API
     try {
-      const insights = await generateAIInsights(dataSummary, openaiApiKey);
-      return NextResponse.json(insights);
+      const aiNarrative = await generateAIInsights(dataSummary, openaiApiKey);
+      const merged: Insights = {
+        summary: aiNarrative.summary || baselineInsights.summary,
+        trends: aiNarrative.trends?.length ? aiNarrative.trends : baselineInsights.trends,
+        anomalies: aiNarrative.anomalies?.length ? aiNarrative.anomalies : baselineInsights.anomalies,
+        recommendations: aiNarrative.recommendations?.length
+          ? aiNarrative.recommendations
+          : baselineInsights.recommendations,
+        deepInsights: baselineInsights.deepInsights,
+      };
+      return NextResponse.json(merged);
     } catch (aiError: any) {
-      // Check if it's a quota/rate limit error
-      const isQuotaError = aiError.message?.includes('quota') || 
-                          aiError.message?.includes('429') ||
-                          aiError.message?.includes('insufficient_quota');
-      
-      if (isQuotaError) {
-        console.warn('OpenAI quota exceeded, falling back to rule-based insights');
-      } else {
-        console.error('OpenAI API error, falling back to rule-based insights:', aiError.message);
-      }
-      
-      // Fallback to rule-based insights
-      const { generateInsights } = await import('@/lib/utils/insights');
-      const insights = generateInsights(data);
-      return NextResponse.json(insights);
+      console.warn('OpenAI enrichment skipped, using quantitative engine:', aiError.message);
+      return NextResponse.json(baselineInsights);
     }
   } catch (error: any) {
     console.error('Error generating insights:', error);
-    
-    // Final fallback to rule-based insights on any other error
+
     if (requestData) {
       try {
-        const { generateInsights } = await import('@/lib/utils/insights');
-        const insights = generateInsights(requestData);
-        return NextResponse.json(insights);
+        return NextResponse.json(generateInsights(requestData));
       } catch (fallbackError) {
         console.error('Fallback insights generation failed:', fallbackError);
       }
     }
-    
-    return NextResponse.json(
-      { error: 'Failed to generate insights' },
-      { status: 500 }
-    );
+
+    return NextResponse.json({ error: 'Failed to generate insights' }, { status: 500 });
   }
 }
 
-function prepareDataSummary(data: ParsedData): string {
-  const { columns, rows, metadata } = data;
-  
-  // Identify numeric columns
-  const numericColumns: { name: string; values: number[] }[] = [];
-  columns.forEach((col, colIndex) => {
-    const values = rows
-      .map(row => row[colIndex])
-      .filter(val => {
-        const num = parseFloat(val);
-        return !isNaN(num) && isFinite(num) && val !== '' && val !== null;
-      })
-      .map(val => parseFloat(val));
-    
-    if (values.length > 0) {
-      numericColumns.push({ name: col, values });
-    }
-  });
+function prepareRichStatisticalDigest(data: ParsedData, deep: DeepInsights): string {
+  const lines: string[] = [];
+  lines.push(`File: ${data.metadata?.fileName || 'Unknown'}`);
+  lines.push(`Shape: ${data.rows.length} rows × ${data.columns.length} columns`);
+  lines.push(`Data Health Score: ${deep.dataHealth.score}/100 (Completeness: ${deep.dataHealth.completenessPct}%, Duplicates: ${deep.dataHealth.duplicateRows})`);
+  lines.push('');
 
-  // Calculate basic statistics
-  const stats = numericColumns.map(col => {
-    const sorted = [...col.values].sort((a, b) => a - b);
-    const mean = col.values.reduce((a, b) => a + b, 0) / col.values.length;
-    const min = sorted[0];
-    const max = sorted[sorted.length - 1];
-    const median = sorted.length % 2 === 0
-      ? (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2
-      : sorted[Math.floor(sorted.length / 2)];
-    
-    return {
-      name: col.name,
-      mean: mean.toFixed(2),
-      median: median.toFixed(2),
-      min: min.toFixed(2),
-      max: max.toFixed(2),
-      count: col.values.length
-    };
-  });
-
-  // Build summary text
-  let summary = `Dataset Analysis Request:\n\n`;
-  summary += `File: ${metadata?.fileName || 'Unknown'}\n`;
-  summary += `Total Rows: ${rows.length}\n`;
-  summary += `Total Columns: ${columns.length}\n`;
-  summary += `Column Names: ${columns.join(', ')}\n\n`;
-
-  if (stats.length > 0) {
-    summary += `Numeric Columns Statistics:\n`;
-    stats.forEach(stat => {
-      summary += `- ${stat.name}: Mean=${stat.mean}, Median=${stat.median}, Min=${stat.min}, Max=${stat.max}, Count=${stat.count}\n`;
+  if (deep.kpis.length > 0) {
+    lines.push('KPI Metrics:');
+    deep.kpis.forEach((k) => {
+      lines.push(
+        `- ${k.label}: Total=${formatMetricValue(k.total, k.type)}, Mean=${formatMetricValue(k.mean, k.type)}, Median=${formatMetricValue(k.median, k.type)}, Growth=${k.growthPct.toFixed(1)}%, R2=${k.rSquared}`
+      );
     });
-    summary += `\n`;
+    lines.push('');
   }
 
-  // Include sample data (first 10 rows)
-  summary += `Sample Data (first 10 rows):\n`;
-  const sampleRows = rows.slice(0, 10);
-  summary += `Columns: ${columns.join(' | ')}\n`;
-  sampleRows.forEach((row, idx) => {
-    summary += `Row ${idx + 1}: ${row.join(' | ')}\n`;
-  });
+  if (deep.correlations.length > 0) {
+    lines.push('Key Correlations:');
+    deep.correlations.slice(0, 5).forEach((c) => {
+      lines.push(`- ${c.interpretation}`);
+    });
+    lines.push('');
+  }
 
-  return summary;
+  if (deep.segments.length > 0) {
+    lines.push('Segment Breakdown:');
+    deep.segments.forEach((s) => {
+      lines.push(
+        `- ${s.metric} by ${s.dimension}: Top="${s.topSegment.name}" (${s.topSegment.sharePct.toFixed(1)}%), Bottom="${s.bottomSegment.name}" (${s.bottomSegment.sharePct.toFixed(1)}%), Pareto=${s.paretoCount} segments drive ${s.paretoSharePct}%`
+      );
+    });
+    lines.push('');
+  }
+
+  if (deep.anomaliesDetailed.length > 0) {
+    lines.push('Top Anomalies:');
+    deep.anomaliesDetailed.slice(0, 5).forEach((a) => {
+      lines.push(`- ${a.description}`);
+    });
+    lines.push('');
+  }
+
+  lines.push('Sample Rows (first 8):');
+  lines.push(data.columns.join(' | '));
+  data.rows.slice(0, 8).forEach((r) => lines.push(r.join(' | ')));
+
+  return lines.join('\n');
 }
 
 async function generateAIInsights(dataSummary: string, apiKey: string) {
-  const prompt = `You are a data analyst AI assistant. Analyze the following dataset and provide insights in JSON format with the following structure:
+  const prompt = `You are a principal business & data analyst. Using the verified statistical digest below, produce executive-level insights in strict JSON:
 {
-  "summary": "A comprehensive 2-3 sentence summary of the dataset and key findings",
-  "trends": ["trend 1", "trend 2", ...],
-  "anomalies": ["anomaly 1", "anomaly 2", ...],
-  "recommendations": ["recommendation 1", "recommendation 2", ...]
+  "summary": "2-3 crisp executive sentences citing exact totals, growth rates, and key drivers.",
+  "trends": ["3-5 specific quantified trend findings"],
+  "anomalies": ["1-5 specific outlier findings with row context"],
+  "recommendations": ["3-5 concrete, impact-oriented business actions tied to the numbers"]
 }
 
-Requirements:
-- Provide 2-5 trends if applicable
-- Provide 1-5 anomalies if any are detected
-- Provide 3-5 actionable recommendations
-- Be specific and data-driven
-- Use clear, professional language
-
-Dataset Information:
+Statistical Digest:
 ${dataSummary}
 
-Respond ONLY with valid JSON, no additional text.`;
+Respond ONLY with valid JSON, no markdown.`;
 
-  try {
-    const response = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: 'gpt-4o-mini', // Using cost-effective model, can be changed to gpt-4 or gpt-3.5-turbo
-        messages: [
-          {
-            role: 'system',
-            content: 'You are a professional data analyst. Always respond with valid JSON only, no markdown formatting.'
-          },
-          {
-            role: 'user',
-            content: prompt
-          }
-        ],
-        temperature: 0.7,
-        max_tokens: 1000,
-      }),
-    });
+  const response = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: 'gpt-4o-mini',
+      messages: [
+        {
+          role: 'system',
+          content: 'You are a principal data analyst. Respond strictly with valid JSON.',
+        },
+        { role: 'user', content: prompt },
+      ],
+      temperature: 0.4,
+      max_tokens: 1000,
+    }),
+  });
 
-    if (!response.ok) {
-      const errorData = await response.text();
-      let errorMessage = `OpenAI API error: ${response.status}`;
-      
-      // Try to parse error details for better error messages
-      try {
-        const errorJson = JSON.parse(errorData);
-        if (errorJson.error?.message) {
-          errorMessage += ` - ${errorJson.error.message}`;
-        } else {
-          errorMessage += ` - ${errorData}`;
-        }
-      } catch {
-        errorMessage += ` - ${errorData}`;
-      }
-      
-      const error = new Error(errorMessage);
-      // Add status code for easier error detection
-      (error as any).statusCode = response.status;
-      (error as any).errorData = errorData;
-      throw error;
-    }
-
-    const result = await response.json();
-    const content = result.choices[0]?.message?.content;
-
-    if (!content) {
-      throw new Error('No content in OpenAI response');
-    }
-
-    // Parse JSON response (handle markdown code blocks if present)
-    let jsonContent = content.trim();
-    if (jsonContent.startsWith('```json')) {
-      jsonContent = jsonContent.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
-    } else if (jsonContent.startsWith('```')) {
-      jsonContent = jsonContent.replace(/```\n?/g, '').trim();
-    }
-
-    const insights = JSON.parse(jsonContent);
-
-    // Validate structure
-    if (!insights.summary || !Array.isArray(insights.trends) || !Array.isArray(insights.anomalies) || !Array.isArray(insights.recommendations)) {
-      throw new Error('Invalid insights structure from AI');
-    }
-
-    return insights;
-  } catch (error: any) {
-    console.error('OpenAI API error:', error);
-    throw error;
+  if (!response.ok) {
+    const errorData = await response.text();
+    throw new Error(`OpenAI API error: ${response.status} - ${errorData}`);
   }
-}
 
+  const result = await response.json();
+  const content = result.choices[0]?.message?.content;
+  if (!content) throw new Error('No content in OpenAI response');
+
+  let jsonContent = content.trim();
+  if (jsonContent.startsWith('```json')) {
+    jsonContent = jsonContent.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
+  } else if (jsonContent.startsWith('```')) {
+    jsonContent = jsonContent.replace(/```\n?/g, '').trim();
+  }
+
+  const parsed = JSON.parse(jsonContent);
+  if (
+    !parsed.summary ||
+    !Array.isArray(parsed.trends) ||
+    !Array.isArray(parsed.anomalies) ||
+    !Array.isArray(parsed.recommendations)
+  ) {
+    throw new Error('Invalid insights structure from AI');
+  }
+
+  return parsed;
+}
